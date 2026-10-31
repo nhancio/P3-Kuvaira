@@ -46,6 +46,13 @@ _sync_check_staged() {
   return 1
 }
 
+# Each app keeps its videos and marketing files in content/, which never goes into git.
+_sync_ignore_content() {
+  grep -qxF '/content/' .gitignore 2>/dev/null \
+    || printf '\n# Videos and marketing content live here; never committed.\n/content/\n' >> .gitignore
+  [ -z "$(git ls-files content)" ] || git rm -r -q --cached content
+}
+
 _sync_merge() {
   case "$1" in refs/heads/main|refs/remotes/origin/HEAD|*/gh-pages) return 0 ;; esac
   git merge-base --is-ancestor "$1" HEAD 2>/dev/null && return 0
@@ -83,6 +90,7 @@ sync_branches_into_main() {
   start="$(git symbolic-ref -q --short HEAD || git rev-parse --short HEAD)"
 
   echo "==> 1/3 Commit pending changes on $start"
+  _sync_ignore_content || return 1
   git add -A || return 1
   _sync_check_staged || return 1
   git diff --cached --quiet || git commit -q -m "chore: commit pending changes before deploy" || return 1
@@ -112,7 +120,15 @@ sync_branches_into_main() {
     exec bash ./deploy.sh "$@"
   fi
 }
+# A fresh checkout has no node_modules; install the locked dependencies before building.
+_ensure_node_deps() {
+  [ -f package.json ] && [ ! -d node_modules ] || return 0
+  echo "==> Installing npm dependencies (node_modules is missing)"
+  if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi \
+    || { echo "Deploy stopped: npm could not install dependencies." >&2; return 1; }
+}
 sync_branches_into_main "$@" || exit 1
+_ensure_node_deps || exit 1
 
 BRANCH="$(git branch --show-current)"
 
@@ -131,7 +147,6 @@ if ! git diff --cached --quiet; then
   git commit -m "${1:-Deploy: $(date '+%Y-%m-%d %H:%M')}"
 fi
 
-gh auth switch --hostname github.com --user "$GITHUB_ACCOUNT" >/dev/null
-git push origin main
+git -c credential.https://github.com.username="$GITHUB_ACCOUNT" push origin main
 
 echo "Pushed main. Netlify is deploying https://kuvaira.in"

@@ -24,3 +24,6 @@ dist-ssr
 *.sw?
 
 .env
+
+# Videos and marketing content live here; never committed.
+/content/

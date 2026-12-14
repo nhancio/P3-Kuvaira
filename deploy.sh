@@ -64,7 +64,7 @@ _sync_merge() {
 }
 
 sync_branches_into_main() {
-  local arg ref start start_ref before tries _SYNC_TOKEN=""
+  local arg ref start start_ref before tries _SYNC_TOKEN="" tree="" main_tree=""
   for arg in "$@"; do
     case "$arg" in -h|--help|--dry-run|--no-git|--no-push|--skip-push|--deploy-only) return 0 ;; esac
   done
@@ -96,13 +96,39 @@ sync_branches_into_main() {
   git diff --cached --quiet || git commit -q -m "chore: commit pending changes before deploy" || return 1
   start_ref="$(git symbolic-ref -q HEAD || git rev-parse HEAD)"
 
-  echo "==> 2/3 Merge local and GitHub branches into main"
+  echo "==> 2/3 Merge local, worktrees and GitHub branches into main"
   _sync_git fetch -q --prune origin || { echo "Deploy stopped: could not fetch from origin." >&2; return 1; }
+  # A linked worktree may own main. Switch there so Git keeps its index consistent.
+  while IFS= read -r -d '' field; do
+    case "$field" in
+      "worktree "*) tree="${field#worktree }" ;;
+      "branch refs/heads/main") main_tree="$tree" ;;
+    esac
+  done < <(git worktree list --porcelain -z)
+  if [[ -n "$main_tree" && ! "$main_tree" -ef . ]]; then
+    cd "$main_tree" || return 1
+    [[ -z "$(git status --porcelain)" ]] || { echo "Commit pending work in $main_tree first." >&2; return 1; }
+  fi
   if git show-ref --verify --quiet refs/heads/main || git show-ref --verify --quiet refs/remotes/origin/main; then
     git checkout -q main || { echo "Deploy stopped: could not switch to main (git's reason is above)." >&2; return 1; }
   else
     git checkout -q -b main || return 1
   fi
+  while IFS= read -r -d '' field; do
+    case "$field" in
+      "worktree "*)
+        tree="${field#worktree }"
+        if [ -d "$tree" ] && ! [ "$tree" -ef . ]; then
+          local changes
+          changes="$(git -C "$tree" status --porcelain)" || return 1
+          if [ -n "$changes" ]; then
+            echo "Deploy stopped: commit pending work in worktree $tree, then rerun." >&2
+            return 1
+          fi
+        fi ;;
+      "HEAD "*) _sync_merge "${field#HEAD }" || return 1 ;;
+    esac
+  done < <(git worktree list --porcelain -z)
   for ref in "$start_ref" $(git for-each-ref --format='%(refname)' refs/heads refs/remotes/origin); do
     _sync_merge "$ref" || { echo "You were on $start; you are now on main." >&2; return 1; }
   done
